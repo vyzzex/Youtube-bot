@@ -31,7 +31,7 @@ Telegram-бот для скачивания видео и аудио с YouTube.
 
 ```bash
 # Клонируй или скачай файлы
-cd youtube_bot
+cd youtube-bot
 
 # Установи зависимости
 pip install -r requirements.txt
@@ -85,7 +85,7 @@ youtube_bot/
 | Параметр | По умолчанию | Описание |
 |---------|------------|----------|
 | `BOT_TOKEN` | (env) | Токен от BotFather |
-| `MAX_FILE_SIZE_MB` | 50 | Лимит файла (MB) |
+| `MAX_FILE_SIZE_MB` | 100 | Лимит файла (MB) |
 | `DOWNLOAD_DIR` | `/tmp/ytbot_downloads` | Папка для временных файлов |
 
 ---
