@@ -1,0 +1,13 @@
+version: "3.9"
+
+services:
+  ytbot:
+    build: .
+    container_name: youtube_downloader_bot
+    restart: unless-stopped
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN}
+    volumes:
+      - /tmp/ytbot_downloads:/tmp/ytbot_downloads
+    # ffmpeg нужен для слияния видео+аудио потоков
+    # Он уже включён в образ через Dockerfile
