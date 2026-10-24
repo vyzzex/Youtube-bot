@@ -1,51 +1,48 @@
 import os
 import re
+import html
 import asyncio
-import logging
 import tempfile
 from pathlib import Path
-
 import yt_dlp
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 from telegram.constants import ParseMode, ChatAction
 
-logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
-logger = logging.getLogger(__name__)
+token = os.getenv("BOT_TOKEN", "")
+max_size = 50 * 1024 * 1024
+dl_dir = Path(tempfile.gettempdir()) / "ytbot"
+dl_dir.mkdir(exist_ok=True)
+per_page = 4
 
-TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-MAX_SIZE = 100 * 1024 * 1024
-DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "ytbot"
-DOWNLOAD_DIR.mkdir(exist_ok=True)
-PAGE_SIZE = 4
-
-YT_REGEX = re.compile(
-    r"(https?://)?(www\.)?(youtube\.com/(watch\?v=|shorts/|embed/|v/)|youtu\.be/)[\w\-]{11}(\S*)?",
+yt_re = re.compile(
+    r"(https?://)?(www\.)?(m\.)?(youtube\.com/(watch\?v=|shorts/|embed/|v/)|youtu\.be/)[\w\-]{11}(\S*)?",
     re.IGNORECASE,
 )
+ansi_re = re.compile(r"\x1b\[[0-9;]*m")
 
-sessions: dict[str, dict] = {}
+cache = {}
 
 
-def find_yt_url(text: str) -> str | None:
-    m = YT_REGEX.search(text)
+def get_yt_url(text):
+    m = yt_re.search(text)
     if not m:
         return None
-    url = m.group(0)
-    return url if url.startswith("http") else "https://" + url
+    u = m.group(0)
+    return u if u.startswith("http") else "https://" + u
 
 
-def fmt_size(b: int | None) -> str:
+def human_size(b):
     if not b:
         return "~"
-    for unit in ("Б", "КБ", "МБ", "ГБ"):
+    for u in ("Б", "КБ", "МБ", "ГБ"):
         if b < 1024:
-            return f"{b:.1f} {unit}"
+            return f"{b:.1f} {u}"
         b /= 1024
     return f"{b:.1f} ТБ"
 
 
-def fmt_duration(sec: int | None) -> str:
+def human_time(sec):
     if not sec:
         return "—"
     h, r = divmod(int(sec), 3600)
@@ -53,72 +50,74 @@ def fmt_duration(sec: int | None) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def pbar(pct: float) -> str:
-    n = int(10 * pct / 100)
+def make_bar(pct):
+    n = max(0, min(10, int(10 * pct / 100)))
     return f"[{'█' * n}{'░' * (10 - n)}] {pct:.0f}%"
 
 
-def fetch_info(url: str) -> dict | None:
+def get_info(url):
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        logger.error(e)
+    except Exception as e:
+        print(f"yt-dlp err: {e}")
         return None
 
 
-def extract_formats(info: dict) -> dict:
-    videos: dict = {}
-    audios: list = []
+def parse_fmts(info):
+    vids = {}
+    auds = []
 
     for f in info.get("formats", []):
-        vcodec = f.get("vcodec", "none")
-        acodec = f.get("acodec", "none")
-        height = f.get("height")
-        size = f.get("filesize") or f.get("filesize_approx")
+        vc = f.get("vcodec", "none")
+        ac = f.get("acodec", "none")
+        h = f.get("height")
+        sz = f.get("filesize") or f.get("filesize_approx")
         ext = f.get("ext", "")
 
-        if vcodec == "none" and acodec != "none":
+        if vc == "none" and ac != "none":
             abr = f.get("abr") or 0
             if abr >= 64:
-                audios.append({"id": f["format_id"], "abr": abr, "size": size})
+                auds.append({"id": f["format_id"], "abr": abr, "size": sz})
             continue
 
-        if vcodec != "none" and height:
-            key = f"{height}p"
-            has_audio = acodec != "none"
-            score = (1000 if has_audio else 0) + (100 if ext == "mp4" else 0) + (size or 0) / 1e6
-            if key not in videos or score > videos[key]["score"]:
-                videos[key] = {"id": f["format_id"], "height": height, "size": size, "has_audio": has_audio, "score": score}
+        if vc != "none" and h:
+            k = f"{h}p"
+            has_aud = ac != "none"
+            score = (1000 if has_aud else 0) + (100 if ext == "mp4" else 0) + (sz or 0) / 1e6
+            if k not in vids or score > vids[k]["score"]:
+                vids[k] = {"id": f["format_id"], "h": h, "size": sz, "aud": has_aud, "score": score}
 
-    sorted_videos = dict(sorted(videos.items(), key=lambda x: x[1]["height"], reverse=True))
-    sorted_audios = sorted(audios, key=lambda x: x["abr"], reverse=True)[:3]
-    return {"video": sorted_videos, "audio": sorted_audios}
+    sv = dict(sorted(vids.items(), key=lambda x: x[1]["h"], reverse=True))
+    sa = sorted(auds, key=lambda x: x["abr"], reverse=True)[:3]
+    return {"video": sv, "audio": sa}
 
 
-def q_emoji(h: int) -> str:
+def q_icon(h):
     return "🔵" if h >= 1080 else "🟢" if h >= 720 else "🟡" if h >= 480 else "🟠"
 
 
-def build_keyboard(formats: dict, key: str, page: int) -> InlineKeyboardMarkup:
-    items = [{"kind": "video", "label": lbl, "fmt": f} for lbl, f in formats["video"].items()]
-    items += [{"kind": "audio", "fmt": f} for f in formats["audio"]]
+def get_kb(fmts, key, page):
+    items = [{"t": "v", "lbl": k, "f": v} for k, v in fmts["video"].items()]
+    items += [{"t": "a", "f": a} for a in fmts["audio"]]
 
-    total = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+    total = max(1, (len(items) + per_page - 1) // per_page)
     page = max(0, min(page, total - 1))
-    chunk = items[page * PAGE_SIZE: page * PAGE_SIZE + PAGE_SIZE]
+    chunk = items[page * per_page : (page + 1) * per_page]
 
     rows = [[InlineKeyboardButton("📺 Лучшее качество (авто)", callback_data=f"dl:best:{key}")]]
 
-    for item in chunk:
-        f = item["fmt"]
-        if item["kind"] == "video":
-            label = f"{q_emoji(f['height'])} {item['label']}{' 🔇' if not f['has_audio'] else ''}  💾 {fmt_size(f['size'])}"
+    for it in chunk:
+        f = it["f"]
+        if it["t"] == "v":
+            mute = " 🔇" if not f["aud"] else ""
+            txt = f"{q_icon(f['h'])} {it['lbl']}{mute}  💾 {human_size(f['size'])}"
             cb = f"dl:video:{f['id']}:{key}"
         else:
-            label = f"🎵 MP3 · {int(f['abr'])} kbps  💾 {fmt_size(f['size'])}"
+            txt = f"🎵 MP3 · {int(f['abr'])} kbps  💾 {human_size(f['size'])}"
             cb = f"dl:audio:{f['id']}:{key}"
-        rows.append([InlineKeyboardButton(label, callback_data=cb)])
+        rows.append([InlineKeyboardButton(txt, callback_data=cb)])
 
     nav = []
     if page > 0:
@@ -134,248 +133,294 @@ def build_keyboard(formats: dict, key: str, page: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        f"👋 <b>Привет, {update.effective_user.first_name}!</b>\n\n"
-        "🎬 Скачиваю видео с YouTube прямо в Telegram.\n\n"
-        "Просто пришли ссылку — и выбери качество.",
+async def start_cmd(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    name = html.escape(upd.effective_user.first_name or "друг")
+    await upd.message.reply_text(
+        f"👋 <b>Привет, {name}!</b>\n\n"
+        "🎬 Я бот,для установки видео из ютуба через ссылку\n"
+        "Кидай ссылку и выбирай нужное качество.",
         parse_mode=ParseMode.HTML,
     )
 
 
-async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def help_cmd(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await ctx.bot.send_message(
-        chat_id=update.effective_chat.id,
+        chat_id=upd.effective_chat.id,
         text=(
             "ℹ️ <b>Справка</b>\n\n"
-            f"Максимальный размер файла — <b>50 МБ</b> (лимит Telegram)\n\n"
+            "Лимит телеги на отправку через бота — <b>50 МБ</b>\n\n"
             "🔵 1080p+  🟢 720p  🟡 480p  🟠 360p-\n"
-            "🔇 — нет встроенного звука, будет добавлен автоматически\n\n"
-            "Если файл не лезет — выбери качество пониже ⭐"
+            "🔇 — дорожка без звука, но бот сам склеит ее с аудио\n\n"
+            "Если видос большой и не пролезает — бери качество пониже."
         ),
         parse_mode=ParseMode.HTML,
     )
 
 
-async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    url = find_yt_url(update.message.text or "")
+async def on_msg(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    url = get_yt_url(upd.message.text or "")
     if not url:
-        await update.message.reply_text(
-            "Пришли ссылку на YouTube-видео 🎬\n\n"
-            "Пример: <code>https://youtu.be/dQw4w9WgXcQ</code>",
+        await upd.message.reply_text(
+            "Скинь нормальную ссылку на YouTube 🎬\n"
+            "Например: <code>https://youtu.be/dQw4w9WgXcQ</code>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    status = await update.message.reply_text("🔍 <b>Получаю информацию…</b>", parse_mode=ParseMode.HTML)
-    await ctx.bot.send_chat_action(update.message.chat_id, ChatAction.TYPING)
+    msg = await upd.message.reply_text("🔍 <b>Чекаю ссылку…</b>", parse_mode=ParseMode.HTML)
+    await ctx.bot.send_chat_action(upd.message.chat_id, ChatAction.TYPING)
 
-    info = await asyncio.get_event_loop().run_in_executor(None, fetch_info, url)
+    loop = asyncio.get_running_loop()
+    info = await loop.run_in_executor(None, get_info, url)
     if not info:
-        await status.edit_text("❌ Не удалось получить информацию о видео. Проверь ссылку.")
+        await msg.edit_text("❌ Не вышло достать инфу о видео. Проверь ссылку.")
         return
 
-    formats = extract_formats(info)
-    session_key = f"{update.effective_user.id}:{update.message.message_id}"
-    sessions[session_key] = {"url": url, "info": info, "formats": formats, "chat_id": update.message.chat_id}
+    fmts = parse_fmts(info)
+    mid = str(upd.message.message_id)
+    cache[f"{upd.effective_user.id}:{mid}"] = {
+        "url": url,
+        "info": info,
+        "fmts": fmts,
+        "cid": upd.message.chat_id,
+    }
 
-    url_key = str(update.message.message_id)
     views = info.get("view_count")
-    caption = (
-        f"🎬 <b>{info.get('title', '—')}</b>\n\n"
-        f"👤 {info.get('channel') or info.get('uploader', '—')}\n"
-        f"⏱ {fmt_duration(info.get('duration'))}  "
-        f"👁 {f'{views:,}'.replace(',', ' ') if views else '—'}\n\n"
-        "⚙️ <b>Выбери формат:</b>"
-    )
-    keyboard = build_keyboard(formats, url_key, 0)
-    await status.delete()
+    v_str = f"{views:,}".replace(",", " ") if views else "—"
+    title = html.escape(info.get("title", "Без названия"))
+    author = html.escape(info.get("channel") or info.get("uploader", "—"))
 
-    if info.get("thumbnail"):
+    cap = (
+        f"🎬 <b>{title}</b>\n\n"
+        f"👤 {author}\n"
+        f"⏱ {human_time(info.get('duration'))}  👁 {v_str}\n\n"
+        "⚙️ <b>Выбери качество:</b>"
+    )
+    kb = get_kb(fmts, mid, 0)
+    await msg.delete()
+
+    thumb = info.get("thumbnail")
+    if thumb:
         try:
-            await update.message.reply_photo(photo=info["thumbnail"], caption=caption, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+            await upd.message.reply_photo(photo=thumb, caption=cap, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
         except Exception:
             pass
 
-    await update.message.reply_text(caption, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    await upd.message.reply_text(cap, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
+async def on_cb(upd: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = upd.callback_query
+    await q.answer()
 
-    data = query.data
-    uid = query.from_user.id
+    d = q.data
+    uid = q.from_user.id
 
-    if data == "noop":
+    if d == "noop":
         return
 
-    if data == "cancel":
-        await query.message.edit_reply_markup(reply_markup=None)
+    if d == "cancel":
+        await q.message.edit_reply_markup(reply_markup=None)
         return
 
-    if data == "help":
-        await cmd_help(update, ctx)
+    if d == "help":
+        await help_cmd(upd, ctx)
         return
 
-    if data.startswith("page:"):
-        _, url_key, p = data.split(":", 2)
-        s = sessions.get(f"{uid}:{url_key}")
+    if d.startswith("page:"):
+        _, key, p = d.split(":", 2)
+        s = cache.get(f"{uid}:{key}")
         if not s:
-            await query.message.reply_text("❌ Сессия истекла, пришли ссылку заново.")
+            await q.message.reply_text("❌ Кэш устарел, закинь ссылку еще раз.")
             return
-        await query.message.edit_reply_markup(reply_markup=build_keyboard(s["formats"], url_key, int(p)))
+        await q.message.edit_reply_markup(reply_markup=get_kb(s["fmts"], key, int(p)))
         return
 
-    if not data.startswith("dl:"):
+    if not d.startswith("dl:"):
         return
 
-    parts = data.split(":", 3)
-    _, dl_type, *rest = parts
+    parts = d.split(":", 3)
+    mode = parts[1]
 
-    if dl_type in ("video", "audio"):
-        fmt_id, url_key = rest[0], rest[1]
+    if mode in ("video", "audio"):
+        fid, key = parts[2], parts[3]
     else:
-        url_key, fmt_id = rest[0], None
+        key, fid = parts[2], None
 
-    s = sessions.get(f"{uid}:{url_key}")
+    s = cache.get(f"{uid}:{key}")
     if not s:
-        await query.message.reply_text("❌ Сессия истекла, пришли ссылку заново.")
+        await q.message.reply_text("❌ Кэш устарел, закинь ссылку еще раз.")
         return
 
-    await query.message.edit_reply_markup(reply_markup=None)
-    await download_and_send(ctx.bot, s["chat_id"], s["url"], s["info"], dl_type, fmt_id, query.message.message_id)
+    await q.message.edit_reply_markup(reply_markup=None)
+    await process_dl(ctx.bot, s["cid"], s["url"], s["info"], mode, fid, int(key))
 
 
-async def download_and_send(bot, chat_id: int, url: str, info: dict, dl_type: str, fmt_id: str | None, reply_to: int) -> None:
-    title = info.get("title", "video")
-    safe_title = re.sub(r'[<>:"/\\|?*]', "", title)[:50]
-    out = DOWNLOAD_DIR / f"{chat_id}_{re.sub(r'[^\\w]', '', url[-12:])}"
+async def process_dl(bot, cid, url, info, mode, fid, reply_id):
+    raw_title = info.get("title", "video")
+    clean_name = re.sub(r'[<>:"/\\|?*]', "", raw_title).strip()[:50] or "video"
+    tag = f"{cid}_{reply_id}_{re.sub(r'[^\w]', '', url[-11:])}"
+    out_path = dl_dir / tag
 
-    status = await bot.send_message(chat_id=chat_id, text=f"⏳ <b>Скачиваю…</b>\n\n{pbar(0)}", parse_mode=ParseMode.HTML, reply_to_message_id=reply_to)
+    status = await bot.send_message(
+        chat_id=cid,
+        text=f"⏳ <b>Начинаю загрузку…</b>\n\n{make_bar(0)}",
+        parse_mode=ParseMode.HTML,
+        reply_to_message_id=reply_id,
+    )
 
-    if dl_type == "audio":
+    if mode == "audio":
         opts = {
-            "format": fmt_id,
-            "outtmpl": str(out) + ".%(ext)s",
+            "format": fid,
+            "outtmpl": str(out_path) + ".%(ext)s",
             "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
         }
-        send_as = "audio"
-    elif dl_type == "best":
+        kind = "audio"
+    elif mode == "best":
         opts = {
             "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
             "merge_output_format": "mp4",
-            "outtmpl": str(out) + ".%(ext)s",
+            "outtmpl": str(out_path) + ".%(ext)s",
         }
-        send_as = "video"
+        kind = "video"
     else:
         opts = {
-            "format": f"{fmt_id}+bestaudio[ext=m4a]/bestaudio/{fmt_id}+bestaudio/best",
+            "format": f"{fid}+bestaudio[ext=m4a]/bestaudio/{fid}+bestaudio/{fid}/best",
             "merge_output_format": "mp4",
-            "outtmpl": str(out) + ".%(ext)s",
+            "outtmpl": str(out_path) + ".%(ext)s",
         }
-        send_as = "video"
+        kind = "video"
 
     opts.update({"quiet": True, "no_warnings": True, "noplaylist": True})
 
-    progress: dict = {"pct": 0.0, "text": ""}
+    prog = {"pct": 0.0, "txt": ""}
 
-    def on_progress(d: dict) -> None:
-        if d["status"] != "downloading":
+    def hook(d):
+        if d.get("status") != "downloading":
             return
         try:
-            pct = float(d.get("_percent_str", "0%").replace("%", "").strip())
-            if abs(pct - progress["pct"]) < 5 and pct < 99:
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            done = d.get("downloaded_bytes", 0)
+            if total:
+                pct = (done / total) * 100
+            else:
+                raw_p = ansi_re.sub("", d.get("_percent_str", "0")).replace("%", "").strip()
+                pct = float(raw_p)
+
+            if abs(pct - prog["pct"]) < 5 and pct < 99:
                 return
-            progress["pct"] = pct
-            progress["text"] = f"⬇️ <b>Скачиваю…</b>\n\n{pbar(pct)}\n\n🚀 {d.get('_speed_str', '—')}  ⏱ {d.get('_eta_str', '—')}"
-        except (ValueError, AttributeError):
+
+            spd = ansi_re.sub("", d.get("_speed_str", "—")).strip()
+            eta = ansi_re.sub("", d.get("_eta_str", "—")).strip()
+            prog["pct"] = pct
+            prog["txt"] = f"⬇️ <b>Качаю…</b>\n\n{make_bar(pct)}\n\n🚀 {spd}  ⏱ {eta}"
+        except Exception:
             pass
 
-    opts["progress_hooks"] = [on_progress]
+    opts["progress_hooks"] = [hook]
+    target_file = None
 
     try:
-        loop = asyncio.get_event_loop()
-        task = asyncio.create_task(loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(opts).download([url])))
+        loop = asyncio.get_running_loop()
+        task = loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(opts).download([url]))
 
+        last_txt = ""
         while not task.done():
             await asyncio.sleep(2)
-            if progress["text"]:
+            if prog["txt"] and prog["txt"] != last_txt:
+                last_txt = prog["txt"]
                 try:
-                    await status.edit_text(progress["text"], parse_mode=ParseMode.HTML)
+                    await status.edit_text(last_txt, parse_mode=ParseMode.HTML)
                 except Exception:
                     pass
         await task
 
-    except Exception as e:
-        logger.error(e)
-        await status.edit_text(f"❌ Ошибка: <code>{str(e)[:200]}</code>", parse_mode=ParseMode.HTML)
-        return
+        for ext in ("mp4", "mp3", "mkv", "webm", "m4a"):
+            p = Path(f"{out_path}.{ext}")
+            if p.exists():
+                target_file = p
+                break
 
-    dl_file = next((Path(str(out) + f".{ext}") for ext in ("mp4", "mkv", "webm", "mp3", "m4a") if Path(str(out) + f".{ext}").exists()), None)
-    if not dl_file:
-        dl_file = next((f for f in DOWNLOAD_DIR.iterdir() if f.name.startswith(out.name)), None)
+        if not target_file:
+            target_file = next((f for f in dl_dir.iterdir() if f.name.startswith(tag)), None)
 
-    if not dl_file or not dl_file.exists():
-        await status.edit_text("❌ Файл не найден после скачивания.")
-        return
+        if not target_file or not target_file.exists():
+            await status.edit_text("❌ Файл куда-то пропал после скачивания.")
+            return
 
-    size = dl_file.stat().st_size
-    if size > MAX_SIZE:
-        await status.edit_text(f"❌ Файл слишком большой ({size / 1024 / 1024:.1f} МБ). Выбери качество пониже ⭐", parse_mode=ParseMode.HTML)
-        dl_file.unlink(missing_ok=True)
-        return
+        sz = target_file.stat().st_size
+        if sz > max_size:
+            await status.edit_text(
+                f"❌ Файл весит {sz / 1024 / 1024:.1f} МБ (лимит бота 50 МБ). Выбери качество пониже.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
-    await status.edit_text(f"⏳ <b>Загружаю в Telegram…</b>  💾 {fmt_size(size)}", parse_mode=ParseMode.HTML)
-    await bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO if send_as == "video" else ChatAction.UPLOAD_DOCUMENT)
+        await status.edit_text(f"⏳ <b>Отправляю в чат…</b>  💾 {human_size(sz)}", parse_mode=ParseMode.HTML)
+        act = ChatAction.UPLOAD_VIDEO if kind == "video" else ChatAction.UPLOAD_VOICE
+        await bot.send_chat_action(cid, act)
 
-    try:
-        with open(dl_file, "rb") as fh:
-            if send_as == "video":
+        cap_title = html.escape(raw_title[:100])
+        with open(target_file, "rb") as f:
+            if kind == "video":
                 await bot.send_video(
-                    chat_id=chat_id,
-                    video=InputFile(fh, filename=f"{safe_title}.mp4"),
-                    caption=f"✅ <b>{title[:100]}</b>",
+                    chat_id=cid,
+                    video=f,
+                    filename=f"{clean_name}.mp4",
+                    caption=f"✅ <b>{cap_title}</b>",
                     parse_mode=ParseMode.HTML,
                     duration=info.get("duration"),
                     width=info.get("width"),
                     height=info.get("height"),
                     supports_streaming=True,
-                    reply_to_message_id=reply_to,
+                    reply_to_message_id=reply_id,
+                    read_timeout=120,
+                    write_timeout=120,
                 )
             else:
                 await bot.send_audio(
-                    chat_id=chat_id,
-                    audio=InputFile(fh, filename=f"{safe_title}.mp3"),
-                    caption=f"✅ <b>{title[:100]}</b>",
+                    chat_id=cid,
+                    audio=f,
+                    filename=f"{clean_name}.mp3",
+                    caption=f"✅ <b>{cap_title}</b>",
                     parse_mode=ParseMode.HTML,
-                    title=title[:64],
+                    title=raw_title[:64],
                     performer=info.get("channel") or info.get("uploader", ""),
                     duration=info.get("duration"),
-                    reply_to_message_id=reply_to,
+                    reply_to_message_id=reply_id,
+                    read_timeout=120,
+                    write_timeout=120,
                 )
         await status.delete()
+
     except Exception as e:
-        logger.error(e)
-        await status.edit_text(f"❌ Не удалось отправить: <code>{str(e)[:150]}</code>", parse_mode=ParseMode.HTML)
+        print(f"dl error: {e}")
+        err_msg = html.escape(str(e)[:150])
+        try:
+            await status.edit_text(f"❌ Ошибка: <code>{err_msg}</code>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
     finally:
-        dl_file.unlink(missing_ok=True)
+        for f in dl_dir.iterdir():
+            if f.name.startswith(tag):
+                f.unlink(missing_ok=True)
 
 
-def main() -> None:
-    if TOKEN == "YOUR_BOT_TOKEN_HERE":
-        print("Укажи BOT_TOKEN")
+def run():
+    if token == "YOUR_BOT_TOKEN_HERE":
+        print("Задай BOT_TOKEN в переменных окружения или в коде")
         return
 
-    app = Application.builder().token(TOKEN).concurrent_updates(True).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app = Application.builder().token(token).concurrent_updates(True).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CallbackQueryHandler(on_cb))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_msg))
+    print("Бот запущен...")
     app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
-    main()
+    run()
 
